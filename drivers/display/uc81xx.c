@@ -227,6 +227,20 @@ static int uc81xx_set_profile(const struct device *dev,
 			return -EIO;
 		}
 
+#if DT_HAS_COMPAT_STATUS_OKAY(ultrachip_uc8151d)
+		/* UC8151D requires PON command after BTST for proper power initialization */
+		LOG_DBG("UC8151D: Sending PON command");
+		if (uc81xx_write_cmd(dev, UC81XX_CMD_PON, NULL, 0)) {
+			return -EIO;
+		}
+
+		/* Wait for power stabilization and BUSY_N = HIGH */
+		k_sleep(K_MSEC(UC81XX_PON_DELAY));
+		uc81xx_busy_wait(dev);
+
+		LOG_DBG("UC8151D: PON command completed");
+#endif
+
 		/*
 		 * Enable LUT overrides if a LUT has been provided by
 		 * the user.
@@ -517,10 +531,7 @@ static int uc81xx_controller_init(const struct device *dev)
 	const struct uc81xx_config *config = dev->config;
 	struct uc81xx_data *data = dev->data;
 
-	if (mipi_dbi_reset(config->mipi_dev, UC81XX_RESET_DELAY) < 0) {
-		return -EIO;
-	}
-
+	mipi_dbi_reset(config->mipi_dev, UC81XX_RESET_DELAY);
 	k_sleep(K_MSEC(UC81XX_RESET_DELAY));
 	uc81xx_busy_wait(dev);
 
@@ -680,6 +691,80 @@ static const struct uc81xx_quirks uc8176_quirks = {
 };
 #endif
 
+#if DT_HAS_COMPAT_STATUS_OKAY(ultrachip_uc8151d)
+static int uc8151d_set_tres(const struct device *dev)
+{
+	const struct uc81xx_config *config = dev->config;
+	const struct uc8151d_tres tres = {
+		.hres_div8 = (config->width / 8) << 3,
+		.vres_h = (config->height >> 8) & 0x01,
+		.vres_l = config->height & 0xFF,
+	};
+
+	LOG_HEXDUMP_DBG(&tres, sizeof(tres), "TRES");
+
+	return uc81xx_write_cmd(dev, UC81XX_CMD_TRES,
+			       (const void *)&tres, sizeof(tres));
+}
+
+static int uc8151d_set_ptl(const struct device *dev, uint16_t x, uint16_t y,
+			   uint16_t x_end_idx, uint16_t y_end_idx,
+			   const struct display_buffer_descriptor *desc)
+{
+	const struct uc8151d_ptl ptl = {
+		.hrst_div8 = (x / 8) << 3,
+		.hred_div8 = (x_end_idx / 8) << 3,
+		.vrst_h = (y >> 8) & 0x01,
+		.vrst_l = y & 0xFF,
+		.vred_h = (y_end_idx >> 8) & 0x01,
+		.vred_l = y_end_idx & 0xFF,
+		.pt_scan = 0x01,  /* Inside + outside scan */
+	};
+
+	/* Setup Partial Window and enable Partial Mode */
+	LOG_HEXDUMP_DBG(&ptl, sizeof(ptl), "ptl");
+
+	return uc81xx_write_cmd(dev, UC81XX_CMD_PTL,
+			       (const void *)&ptl, sizeof(ptl));
+}
+
+static int uc8151d_set_cdi(const struct device *dev, bool border)
+{
+	const struct uc81xx_config *config = dev->config;
+	const struct uc81xx_data *data = dev->data;
+	const struct uc81xx_profile *p = config->profiles[data->profile];
+	uint8_t cdi = UC8151D_CDI_DEFAULT;  /* Start with 0xD7 */
+
+	if (!p || !p->override_cdi) {
+		/* Use default CDI value if no profile override */
+		cdi = UC8151D_CDI_DEFAULT;
+	} else {
+		/* Keep VBD and DDX bits from default, use profile CDI interval */
+		cdi = (UC8151D_CDI_DEFAULT & (UC8151D_CDI_VBD_MASK | UC8151D_CDI_DDX_MASK)) |
+		      (p->cdi & UC8151D_CDI_MASK);
+	}
+
+	if (!border) {
+		/* Set VBD to floating for no border */
+		cdi = (cdi & ~UC8151D_CDI_VBD_MASK) | UC8151D_CDI_VBD_FLOATING;
+	}
+
+	LOG_DBG("CDI: %#hhx", cdi);
+	return uc81xx_write_cmd_uint8(dev, UC81XX_CMD_CDI, cdi);
+}
+
+static const struct uc81xx_quirks uc8151d_quirks = {
+	.max_width = 160,      /* Actual max from datasheet */
+	.max_height = 296,     /* Actual max from datasheet */
+
+	.auto_copy = false,    /* Manual copy required */
+
+	.set_cdi = uc8151d_set_cdi,
+	.set_tres = uc8151d_set_tres,
+	.set_ptl = uc8151d_set_ptl,
+};
+#endif
+
 #if DT_HAS_COMPAT_STATUS_OKAY(ultrachip_uc8179)
 static int uc8179_set_cdi(const struct device *dev, bool border)
 {
@@ -812,6 +897,9 @@ DT_FOREACH_STATUS_OKAY_VARGS(ultrachip_uc8175, UC81XX_DEFINE,
 
 DT_FOREACH_STATUS_OKAY_VARGS(ultrachip_uc8176, UC81XX_DEFINE,
 			     &uc8176_quirks);
+
+DT_FOREACH_STATUS_OKAY_VARGS(ultrachip_uc8151d, UC81XX_DEFINE,
+			     &uc8151d_quirks);
 
 DT_FOREACH_STATUS_OKAY_VARGS(ultrachip_uc8179, UC81XX_DEFINE,
 			     &uc8179_quirks);
